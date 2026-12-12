@@ -1,0 +1,63 @@
+rules_version = '2';
+// =====================================================================
+// REGLAS DE SEGURIDAD DE FIRESTORE - Delivery Tena (fase 2)
+// Copia TODO este archivo en Firebase -> Firestore Database -> Reglas -> Publicar.
+//
+// Como funciona el acceso (sin contrasenas):
+//  - Cada codigo de acceso es un documento en "accesos" (solo lo leen los
+//    administradores). ID:  A_<CODIGO> (admin), R_<restaurante>_<CODIGO>,
+//    D_<repartidor>_<CODIGO>
+//  - Al entrar con un codigo, el telefono abre una "sesion" anonima que solo
+//    se acepta si ese codigo existe. Si se revoca el codigo, la sesion muere.
+//  - Suscripciones: si un restaurante o repartidor pasa su fecha de corte
+//    (vencimiento + dias de gracia), ya no recibe ni toma pedidos.
+// =====================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- ayudantes ----------
+    function rutaSesion() { return /databases/$(database)/documents/sesiones/$(request.auth.uid); }
+    function tieneSesion() { return request.auth != null && exists(rutaSesion()); }
+    function ses() { return get(rutaSesion()).data; }
+    function esAdmin() {
+      return tieneSesion() && ses().rol == 'admin'
+        && exists(/databases/$(database)/documents/accesos/$('A_' + ses().k));
+    }
+    function esRest() {
+      return tieneSesion() && ses().rol == 'rest'
+        && exists(/databases/$(database)/documents/accesos/$('R_' + ses().rest + '_' + ses().k));
+    }
+    function esRep() {
+      return tieneSesion() && ses().rol == 'rep'
+        && exists(/databases/$(database)/documents/accesos/$('D_' + ses().rep + '_' + ses().k));
+    }
+    function esRestDe(rid) { return esRest() && ses().rest == rid; }
+    function vigente(doc) {
+      return doc.get('suscripcion', {}).get('corteMs', 0) > request.time.toMillis();
+    }
+    function repHabilitado() {
+      let r = get(/databases/$(database)/documents/repartidores/$(ses().rep)).data;
+      return r.get('activo', true) == true && r.get('bloqueado', false) == false && vigente(r)
+        && (r.get('ejemplo', false) == true || exists(/databases/$(database)/documents/contratosRep/$(ses().rep)));
+    }
+    // el restaurante marco a este repartidor como de confianza (puede pagarle la comida despues)
+    function confiaEn(restId) {
+      return get(/databases/$(database)/documents/restaurantes/$(restId)).data.get('confianza', {}).get(ses().rep, '') != '';
+    }
+    // Canje de un codigo de registro/reactivacion: la sesion nueva (creada en la
+    // misma escritura) trae el codigo; el codigo debe estar sin usar y quedar
+    // marcado como usado por esta misma cuenta.
+    function sesionNueva() { return getAfter(/databases/$(database)/documents/sesiones/$(request.auth.uid)).data; }
+    function invDe(s) { return get(/databases/$(database)/documents/invitaciones/$(s.get('inv', '-'))).data; }
+    function canjeValido(tipo, id) {
+      let s = sesionNueva();
+      let inv = invDe(s);
+      return request.auth != null && s.rol == tipo && (tipo == 'rest' ? s.rest : s.rep) == id
+        && inv.tipo == tipo && inv.usado == false
+        && getAfter(/databases/$(database)/documents/invitaciones/$(s.inv)).data.usadoPor == id;
+    }
+    function canjeNuevo(tipo, id) {
+      return canjeValido(tipo, id) && invDe(sesionNueva()).ref == ''
+    // … (resto de reglas por colección omitido / remaining rules omitted)
+  }
+}
